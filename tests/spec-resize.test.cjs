@@ -20,9 +20,9 @@ html = html.replace('</head>',`<style>${css}</style></head>`);
     page.setDefaultTimeout(10000);
     const errors=[]; page.on('pageerror',error=>errors.push(error.message));
     await page.route('**/*',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:html}));
-    async function load(ratio,visualizationRatio = .5) {
+    async function load(ratio,visualizationRatio = .5,historyRestored = false) {
       await page.goto('https://progalap.elte.hu/specifikacio/');
-      await page.evaluate(({ratio,visualizationRatio})=>{
+      await page.evaluate(({ratio,visualizationRatio,historyRestored})=>{
         window.settings={specPanelRatio:ratio,specVisualizationRatio:visualizationRatio};
         window.browser={storage:{local:{get:async()=>settings,set:async value=>Object.assign(settings,value)}}};
         // The real client's V7 panel-toggle behavior, independent of Monaco/auth.
@@ -37,7 +37,8 @@ html = html.replace('</head>',`<style>${css}</style></head>`);
         document.getElementById('panel-buttons').addEventListener('click',nativePanels);
         document.getElementById('panel-buttons').addEventListener('change',nativePanels);
         nativePanels();
-      },{ratio,visualizationRatio});
+        if (historyRestored) document.getElementById('show-history').checked = true;
+      },{ratio,visualizationRatio,historyRestored});
       await page.addScriptTag({path:path.join(repository,'spec-resize.js')});
       await settle();
     }
@@ -60,6 +61,12 @@ html = html.replace('</head>',`<style>${css}</style></head>`);
       },flags);
       await settle();
     }
+    await load(.6,.5,true);
+    assert(await page.locator('#show-history').isChecked());
+    assert((await sizes()).history>0);
+    await page.locator('label[for="show-history"]').click();
+    await settle();
+    assert.equal((await sizes()).history,0);
     await load(.6);
     assert.equal((await sizes()).value,60);
     const divider=page.locator('#spec-panel-divider');

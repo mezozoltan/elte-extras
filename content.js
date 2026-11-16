@@ -287,7 +287,9 @@
   }
   async function request(url, options = {}) {
     const response = await fetch(url, {...options, signal: AbortSignal.timeout(15000)});
-    if (response.status === 401 || response.status === 403) throw new Error("Jelentkezz be a Stuki oldalon, majd nyomj a ↻ gombra.");
+    if (response.status === 401) throw new Error("Jelentkezz be a Stuki oldalon, majd nyomj a ↻ gombra.");
+    if (response.status === 403) throw new Error("Az ELTE szervere megtagadta a hozzáférést (HTTP 403).");
+    if (response.status >= 500) throw new Error(`Az ELTE Stuki szolgáltatása jelenleg nem elérhető (HTTP ${response.status}). Próbáld újra később.`);
     if (response.status === 404) throw new Error("A szerver nem kínál mentéslistát ezen az API-végponton (404).");
     if (!response.ok) throw new Error(`A szerver hibát jelzett (HTTP ${response.status}).`);
     return response.json();
@@ -316,8 +318,8 @@
       if (mine !== generation) return;
       rows = []; loaded = false; render();
       $("updated").textContent = "";
-      const message = error.name === "TimeoutError" ? "A szerver nem válaszolt időben. Próbáld újra a ↻ gombbal." :
-        error instanceof TypeError ? "Az API nem érhető el. Ellenőrizd a kapcsolatot és a bővítmény webhelyengedélyét, majd frissíts." : error.message;
+      const message = error.name === "TimeoutError" ? "Az ELTE Stuki szervere nem válaszolt időben. Próbáld újra a ↻ gombbal." :
+        error instanceof TypeError ? "Nem sikerült elérni az ELTE Stuki szolgáltatását. Ellenőrizd a kapcsolatot, majd nyomj a ↻ gombra." : error.message;
       setStatus(message, true);
     } finally { busy = false; $("refresh").disabled = false; }
   }

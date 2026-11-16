@@ -15,6 +15,7 @@ const repository = path.resolve(__dirname, '..');
     const page = await browser.newPage();
     const saves = [], errors = [];
     let lastSaved = null, failSave = false;
+    let listStatus = 200;
     page.on('pageerror', error => errors.push(error.message));
     await page.route('https://progalap.elte.hu/**', route => {
       if (route.request().url().includes('/assets/app.js')) return route.fulfill({contentType:'application/javascript',body:bundle});
@@ -31,7 +32,7 @@ const repository = path.resolve(__dirname, '..');
         lastSaved = {...payload,id:saves.length,uuid:`test-save-${saves.length}`,neptun:'TEST'};
         return route.fulfill({headers,json:lastSaved});
       }
-      if (request.url().endsWith('/structograms')) return route.fulfill({headers,json:lastSaved?[lastSaved]:[]});
+      if (request.url().endsWith('/structograms')) return route.fulfill({status:listStatus,headers,json:lastSaved?[lastSaved]:[]});
       if (request.url().includes('/structograms/test-save-') && lastSaved) return route.fulfill({headers,json:lastSaved});
       return route.fulfill({status:404,headers,json:{error:'Unexpected intercepted request'}});
     });
@@ -132,6 +133,15 @@ const repository = path.resolve(__dirname, '..');
     assert.equal(await visible(),true);
     await page.keyboard.press('Escape');
     assert.equal(await visible(),false);
+    if (await page.evaluate(() => testShadow.getElementById('panel').hidden)) {
+      await page.getByRole('button',{name:'History',exact:true}).click();
+    }
+    for (const [code,message] of [[503,'jelenleg nem elérhető'],[403,'megtagadta a hozzáférést'],[401,'Jelentkezz be']]) {
+      await page.waitForFunction(() => !testShadow.getElementById('refresh').disabled);
+      listStatus = code;
+      await click('refresh');
+      await page.waitForFunction(text => testShadow.getElementById('status').textContent.includes(text),message);
+    }
     assert.deepEqual(errors,[]);
     console.log('PASS: empty Save and Ctrl+S blocked, undo/redo updates Save, Help clears History, first-save naming, validation, cancel, Enter, native saves, version linking, failed-save retry, Escape');
   } finally { await browser.close(); }

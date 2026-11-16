@@ -6,6 +6,7 @@
   const editor = document.getElementById('editor-container');
   const data = document.getElementById('data-container');
   const history = document.getElementById('history-container');
+  const historyToggle = document.getElementById('show-history');
   const visualization = document.getElementById('visualization-container');
   const left = editor?.parentElement;
   const row = left?.parentElement;
@@ -197,6 +198,14 @@
   resize.observe(left);
   document.getElementById('panel-buttons')?.addEventListener('change',schedule);
   document.getElementById('panel-buttons')?.addEventListener('click',schedule);
+  // Firefox can restore the checkbox on reload while the panel keeps its initial class.
+  function restoreHistoryVisibility() {
+    if (!history || !historyToggle) return;
+    history.classList.toggle('hidden',!historyToggle.checked);
+    schedule();
+  }
+  restoreHistoryVisibility();
+  window.addEventListener('pageshow',restoreHistoryVisibility);
   browser.storage.local.get(['specPanelRatio','specVisualizationRatio']).then(settings => {
     if (!dragging && Number.isFinite(settings.specPanelRatio) && settings.specPanelRatio >= .05 && settings.specPanelRatio <= .95) ratio = settings.specPanelRatio;
     if (!visualizationDragging && Number.isFinite(settings.specVisualizationRatio) && settings.specVisualizationRatio >= .05 && settings.specVisualizationRatio <= .95) visualizationRatio = settings.specVisualizationRatio;

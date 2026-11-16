@@ -76,6 +76,8 @@ This feature reads only test results already rendered in the page. It makes no n
 
 ## API and privacy
 
+Stuki and Specifikáció keep read-only copies of saved documents in the browser. **Helyi mentések** opens the available copies. Saved UUID links check ELTE first and can open a local copy during an outage. While that copy is open, the extension checks whether ELTE can serve the document again and reloads when it can. Open the editors while signed in to let the extension collect copies. It can cache documents the server returns in its list, plus documents you open or save. The editor site and its assets must still load.
+
 The extension runs on the Structogram and Specification editors, Progenv, and supported Klettner course pages. Stuki history reads:
 
 - `GET https://webprogramozas.inf.elte.hu:3000/me` using the existing session.

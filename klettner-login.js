@@ -35,7 +35,7 @@
     }
     #elte-extras-slide-viewer::backdrop { background:#000c; }
     #elte-extras-slide-viewer .elte-slide-toolbar {
-      display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:8px;
+      display:grid; grid-template-columns:minmax(0,1fr) auto auto auto; align-items:center; gap:8px;
       height:var(--toolbar-height); box-sizing:border-box; padding:0 8px; background:#705241;
     }
     #elte-extras-slide-viewer .elte-slide-toolbar strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -50,12 +50,17 @@
     #elte-extras-slide-viewer input { width:5ch; text-align:center; background:#33363b; }
     #elte-extras-slide-viewer :is(button,input):focus-visible { outline:2px solid #fff; outline-offset:1px; }
     #elte-extras-slide-viewer .elte-slide-stage {
-      position:relative; display:grid; place-items:center; aspect-ratio:var(--slide-ratio);
+      position:relative; display:grid; place-items:center; aspect-ratio:var(--slide-ratio); cursor:pointer;
     }
     #elte-extras-slide-viewer .elte-slide-stage img {
       position:absolute; width:100%; height:100%; object-fit:contain; border:0; padding:0; margin:0;
     }
     #elte-extras-slide-viewer .elte-slide-stage p { position:relative; margin:0; }
+    #elte-extras-slide-viewer .elte-pdf-status {
+      position:absolute; bottom:8px; inset-inline:8px; width:fit-content; max-width:calc(100% - 16px);
+      margin:auto; padding:4px 8px; background:#33363b; color:#fff;
+    }
+    #elte-extras-slide-viewer .elte-pdf-status:empty { display:none; }
     @media(max-width:767px) {
       #elte-extras-klettner-login { align-self:flex-start; margin-top:8px; margin-right:6px; }
       #elte-extras-klettner-login > :is(a,span) { padding-inline:12px; }
@@ -76,34 +81,129 @@
     if (event.target === dialog) dialog.close();
   });
   let frame = null;
+  let pendingSlide = null;
   dialog.addEventListener('close',()=>{
     if (dialog.open) return;
     frame?.remove();
     frame = null;
+    pendingSlide = null;
   });
 
   function isNormalClick(event) {
     return event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
   }
 
-  function openLogin() {
+  function finishLogin() {
+    const slide = pendingSlide;
+    pendingSlide = null;
+    render('in');
+    lastCheckFinished = performance.now();
+    dialog.close();
+    if (slide?.isConnected) openSlides(slide);
+  }
+
+  function isLoginSuccess(message) {
+    return /^Sikeres bejelentkez[é\uFFFD]s![^\S\r\n]*(?:\r\n?|\n|$)/u.test(message.trimStart());
+  }
+
+  function openLogin(slide = null) {
     if (dialog.open) return;
+    pendingSlide = slide;
     frame?.remove();
     const loginFrame = document.createElement('iframe');
     loginFrame.title = 'ELTE központi bejelentkezés';
     loginFrame.addEventListener('load',async()=>{
-      // The identity provider is cross-origin. Only react once it returns to
-      // the original site's login file, and verify with our own session check.
+      // Only inspect ELTE's same-origin success file after the identity provider returns.
+      let message;
       try {
-        if (loginFrame.contentWindow.location.href !== loginURL) return;
+        const url = new URL(loginFrame.contentWindow.location.href);
+        if (url.origin + url.pathname !== loginURL) return;
+        message = loginFrame.contentDocument?.body?.textContent;
       } catch { return; }
       if (checking) await checking;
-      if (dialog.open && frame === loginFrame) await refresh(true);
+      if (!dialog.open || frame !== loginFrame) return;
+      if (message && isLoginSuccess(message)) finishLogin();
+      else await refresh(true);
     });
     loginFrame.src = loginURL;
     frame = loginFrame;
     dialog.append(loginFrame);
     dialog.showModal();
+  }
+
+  function makeSlidePdf(slides) {
+    const parts = [];
+    const offsets = [0];
+    let length = 0;
+    function append(part) {
+      // PDF syntax here is ASCII. The image data is kept in binary blobs.
+      length += typeof part === 'string' ? part.length : part.size ?? part.byteLength;
+      parts.push(part);
+    }
+    function object(contents, stream) {
+      const id = offsets.length;
+      offsets.push(length);
+      append(`${id} 0 obj\n${contents}\n`);
+      if (stream) {
+        append('stream\n');
+        append(stream);
+        append('\nendstream\n');
+      }
+      append('endobj\n');
+    }
+    append('%PDF-1.4\n');
+    append(Uint8Array.of(37,226,227,207,211,10));
+    object('<< /Type /Catalog /Pages 2 0 R >>');
+    const pageRefs = slides.map((_,index)=>`${3 + index * 3} 0 R`).join(' ');
+    object(`<< /Type /Pages /Count ${slides.length} /Kids [${pageRefs}] >>`);
+    for (const {jpeg,width,height} of slides) {
+      const imageId = offsets.length + 1;
+      const contentId = imageId + 1;
+      const pageWidth = width * 0.75;
+      const pageHeight = height * 0.75;
+      const drawing = `q\n${pageWidth} 0 0 ${pageHeight} 0 0 cm\n/Slide Do\nQ`;
+      object(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}]
+        /Resources << /XObject << /Slide ${imageId} 0 R >> >> /Contents ${contentId} 0 R >>`);
+      object(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height}
+        /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.size} >>`,jpeg);
+      object(`<< /Length ${drawing.length} >>`,drawing);
+    }
+    const xref = length;
+    append(`xref\n0 ${offsets.length}\n0000000000 65535 f \n`);
+    for (const offset of offsets.slice(1)) append(`${String(offset).padStart(10,'0')} 00000 n \n`);
+    append(`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+    return new Blob(parts,{type:'application/pdf'});
+  }
+
+  async function downloadSlides(pages,status,signal) {
+    const slides = [];
+    const canvas = new OffscreenCanvas(1,1);
+    const context = canvas.getContext('2d',{alpha:false});
+    for (const {url} of pages) {
+      status.textContent = `PDF készítése: ${slides.length} / ${pages.length}`;
+      const requestSignal = AbortSignal.any([signal,AbortSignal.timeout(15000)]);
+      const response = await fetch(url,{credentials:'same-origin',redirect:'error',signal:requestSignal});
+      if (!response.ok) throw new Error(`Slide request failed (${response.status})`);
+      const image = await createImageBitmap(await response.blob());
+      try {
+        canvas.width = image.width;
+        canvas.height = image.height;
+        context.fillStyle = '#fff';
+        context.fillRect(0,0,image.width,image.height);
+        context.drawImage(image,0,0);
+        const jpeg = await canvas.convertToBlob({type:'image/jpeg',quality:0.95});
+        slides.push({jpeg,width:image.width,height:image.height});
+      } finally {
+        image.close();
+      }
+    }
+    signal.throwIfAborted();
+    const url = URL.createObjectURL(makeSlidePdf(slides));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'Klettner-diák.pdf';
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
   }
 
   function openSlides(link) {
@@ -129,14 +229,18 @@
           <span></span>
           <button type="button" aria-label="Következő oldal">→</button>
         </div>
+        <button type="button" title="PDF letöltése" aria-label="PDF letöltése">PDF ↓</button>
         <button type="button" autofocus>Bezárás</button>
       </div>
-      <div class="elte-slide-stage" tabindex="-1"><p role="status"></p></div>`;
+      <div class="elte-slide-stage" tabindex="-1"><p role="status"></p></div>
+      <p class="elte-pdf-status" role="status"></p>`;
     const title = viewer.querySelector('strong');
     const input = viewer.querySelector('input');
-    const [previous,next,close] = viewer.querySelectorAll('button[type="button"]');
+    const [previous,next,download,close] = viewer.querySelectorAll('button[type="button"]');
     const stage = viewer.querySelector('.elte-slide-stage');
     const status = stage.querySelector('p');
+    const pdfStatus = viewer.querySelector('.elte-pdf-status');
+    const pdfController = new AbortController();
     viewer.querySelector('.elte-slide-navigation span').textContent = `/ ${pages.length}`;
 
     const images = new Map();
@@ -189,6 +293,22 @@
     input.addEventListener('keydown',event=>{ if (event.key === 'Enter') stage.focus(); });
     previous.addEventListener('click',()=>showPage(current - 1));
     next.addEventListener('click',()=>showPage(current + 1));
+    stage.addEventListener('click',event=>{
+      if (!isNormalClick(event)) return;
+      const {left,width} = stage.getBoundingClientRect();
+      showPage(current + (event.clientX < left + width / 2 ? -1 : 1));
+    });
+    download.addEventListener('click',async()=>{
+      download.disabled = true;
+      try {
+        await downloadSlides(pages,pdfStatus,pdfController.signal);
+        pdfStatus.textContent = '';
+      } catch {
+        if (!pdfController.signal.aborted) pdfStatus.textContent = 'A PDF nem tölthető le. Próbáld újra.';
+      } finally {
+        download.disabled = false;
+      }
+    });
     close.addEventListener('click',()=>viewer.close());
     viewer.addEventListener('click',event=>{
       if (event.target !== viewer) return;
@@ -202,6 +322,7 @@
       showPage(current + (event.key === 'ArrowRight' ? 1 : -1));
     });
     viewer.addEventListener('close',()=>{
+      pdfController.abort();
       for (const image of images.values()) if (!image.complete) image.removeAttribute('src');
       viewer.remove();
     });
@@ -245,7 +366,7 @@
       if (response.ok && /^text\/plain(?:\s*;|$)/i.test(response.headers.get('Content-Type') || '')) {
         // Some responses use a legacy encoding or already contain a replacement character for é.
         const message = await response.text();
-        if (/^Sikeres bejelentkez[é\uFFFD]s![^\S\r\n]*(?:\r\n?|\n|$)/u.test(message.trimStart())) return 'in';
+        if (isLoginSuccess(message)) return 'in';
       }
     } catch { /* Retry inconclusive responses without claiming the session expired. */ }
     return null;
@@ -263,7 +384,7 @@
         state = await check();
       }
       render(state);
-      if (state === 'in' && dialog.open) dialog.close();
+      if (state === 'in' && dialog.open) finishLogin();
       return state;
     })().finally(()=>{
       lastCheckFinished = performance.now();
@@ -274,6 +395,17 @@
   let checkingSlide = false;
   function isSlide(link) {
     return link.origin === location.origin && /^\/Downloads\/progptin\/dia\d+\/Dia\d+\.jpg$/i.test(link.pathname);
+  }
+  async function checkSlide(url) {
+    try {
+      const response = await fetch(url,{
+        method:'HEAD', credentials:'same-origin', cache:'no-store', redirect:'manual',
+        signal:AbortSignal.timeout(5000)
+      });
+      if (response.ok && /^image\//i.test(response.headers.get('Content-Type') || '')) return 'in';
+      if (response.type === 'opaqueredirect' || response.status === 401) return 'out';
+    } catch { /* Fall back to the login endpoint if the image probe fails. */ }
+    return refresh();
   }
   document.addEventListener('click',async event=>{
     if (!event.isTrusted || !isNormalClick(event)) return;
@@ -287,8 +419,9 @@
     if (checkingSlide) return;
     checkingSlide = true;
     try {
-      const state = await refresh();
-      if (state === 'out') openLogin();
+      const state = await checkSlide(link.href);
+      render(state ?? null);
+      if (state === 'out') openLogin(link);
       else if (state === 'in' && link.isConnected) openSlides(link);
       else if (link.isConnected) link.click(); // Let the site's viewer handle the replayed click.
     } finally {

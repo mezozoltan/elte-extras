@@ -20,7 +20,7 @@ const root=path.resolve(__dirname,'..');
     const python=process.env.PYTHON || (process.platform==='win32'?'python':'python3');
     const packaged=spawnSync(python,['-c',`import pathlib,sys,zipfile
 root=pathlib.Path(sys.argv[1])
-files=['manifest.json','popup.html','popup.css','popup.js','site-favicon.js','content.js','model.js','progenv.js','progenv-model.js','output-diff.js','progenv-output-hints.js','spec-resize.js','klettner-login.js']
+files=['manifest.json','popup.html','popup.css','popup.js','site-favicon.js','content.js','model.js','progenv.js','progenv-model.js','output-diff.js','progenv-output-hints.js','spec-resize.js','klettner-login.js','editor-offline.js','editor-offline-settings.js']
 with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
  for name in files: archive.write(root/name,name)
  for image in (root/'icons').iterdir():
@@ -31,7 +31,11 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     const addonId=manifest.browser_specific_settings.gecko.id;
     const uuid='81c23b24-a315-4ef4-b341-360533455e91';
     const options=new firefox.Options().addArguments('-headless').enableBidi()
-      .setPreference('extensions.webextensions.uuids',JSON.stringify({[addonId]:uuid}));
+      .setPreference('extensions.webextensions.uuids',JSON.stringify({[addonId]:uuid}))
+      .setPreference('browser.download.folderList',2)
+      .setPreference('browser.download.dir',folder)
+      .setPreference('browser.download.alwaysOpenPanel',false)
+      .setPreference('browser.download.useDownloadDir',true);
     if(process.env.FIREFOX_BINARY) options.setBinary(process.env.FIREFOX_BINARY);
     const builder=new Builder().forBrowser('firefox').setFirefoxOptions(options);
     builder.setFirefoxService(new firefox.ServiceBuilder(process.env.GECKODRIVER_PATH).addArguments('--allow-system-access'));
@@ -43,8 +47,10 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     const klettner='https://klettner.web.elte.hu';
     const sso='https://idp.elte.hu';
     let loginReplies=[302], loginChecks=0, ssoVisits=0;
+    let slidesAccessible=false;
     const loginTrace=[];
     const slideRequests=new Set();
+    const sampleImage=fs.readFileSync(path.join(root,'icons/klettner.jpg')).toString('base64');
     await network.beforeRequestSent(async event=>{
       if(event.request.url.startsWith(sso+'/')) {
         try {
@@ -74,18 +80,22 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
             status=loginReplies.shift() ?? 500; type='text/plain';
             loginTrace.push({status, destination:event.request.headers.find(h=>h.name.toLowerCase()==='sec-fetch-dest')?.value.value});
             body=status===200?'Sikeres bejelentkezés!\nPlease return to the course page.':'';
-            if(status===200 && [6,7].includes(loginChecks)) body=body.replace('é','\uFFFD');
+            if(status===200 && loginChecks===3) body=body.replace('é','\uFFFD');
           } else if(pathname==='/test-sso-complete') {
-            status=302; body=''; loginReplies=[200,503,200];
+            status=302; body=''; loginReplies=[200]; slidesAccessible=true;
           } else if(pathname.startsWith('/Downloads/progptin/dia1/')) {
-            slideRequests.add(pathname);
-            type='image/svg+xml';
-            body='<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="blue"/></svg>';
+            if (!slidesAccessible) { status=302; body=''; }
+            else {
+              slideRequests.add(pathname);
+              type='image/jpeg';
+              body=sampleImage;
+            }
           }
           const headers=[new Header('Content-Type',new BytesValue('string',type))];
           if(status===302) headers.push(new Header('Location',new BytesValue('string',
-            pathname===loginPath ? sso+'/test-sso' : klettner+loginPath)));
-          const responseBody=pathname===loginPath && status===200 && !body.includes('\uFFFD')
+            pathname==='/test-sso-complete' ? klettner+loginPath+'?complete=1' : sso+'/test-sso')));
+          const responseBody=type==='image/jpeg' ? new BytesValue('base64',body)
+            : pathname===loginPath && status===200 && !body.includes('\uFFFD')
             ? new BytesValue('base64',Buffer.from(body,'latin1').toString('base64'))
             : new BytesValue('string',body);
           await network.provideResponse(new ProvideResponseParameters(event.request.request).statusCode(status)
@@ -153,7 +163,7 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     await driver.findElement(By.id('public')).click();
     assert.equal(new URL(await driver.getCurrentUrl()).hash,'#public');
     assert.equal(loginChecks,1);
-    loginReplies=[302,302];
+    loginReplies=[302];
     const windowsBeforeLogin=await driver.getAllWindowHandles();
     await slide.click();
     const dialog=await driver.wait(until.elementLocated(By.css('#elte-extras-klettner-dialog[open]')),10000);
@@ -168,29 +178,28 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     await driver.switchTo().defaultContent();
     assert.equal(ssoVisits,1);
     await driver.executeScript(()=>document.dispatchEvent(new Event('visibilitychange')));
-    assert.equal(loginChecks,3,'Do not start another login probe while the dialog is open');
+    assert.equal(loginChecks,2,'Do not start another login probe while the dialog is open');
     await driver.switchTo().frame(frame);
     await finishLogin.click();
     await driver.switchTo().defaultContent();
     const loggedIn=await driver.wait(until.elementLocated(By.css(loginControl+' > span')),10000);
     assert.equal(await loggedIn.getText(),'BEJELENTKEZVE');
-    assert.equal(loginChecks,6,JSON.stringify(loginTrace));
+    assert.equal(loginChecks,3,JSON.stringify(loginTrace));
     await driver.wait(until.elementIsNotVisible(dialog),10000);
     await driver.wait(async()=>!(await dialog.findElements(By.css('iframe'))).length,10000);
-    loginReplies=[200];
-    await slide.click();
     const slideViewer=await driver.wait(until.elementLocated(By.id('elte-extras-slide-viewer')),10000);
     assert.equal(await viewer.getText(),'');
     assert.equal(await slideViewer.findElement(By.css('.elte-slide-navigation span')).getText(),'/ 13');
-    assert.equal(await slideViewer.findElements(By.css('button')).then(buttons=>buttons.length),3);
+    assert.equal(await slideViewer.findElements(By.css('button')).then(buttons=>buttons.length),4);
     const pageNumber=await slideViewer.findElement(By.css('input'));
     const slideTitle=await slideViewer.findElement(By.css('strong'));
     await driver.wait(()=>slideRequests.size>=9,10000);
     assert.deepEqual(slideRequests,new Set([1,2,3,4,5,6,7,12,13].map(index=>`/Downloads/progptin/dia1/Dia${index}.JPG`)));
-    await driver.actions().sendKeys(Key.ARROW_LEFT).perform();
+    const slideStage=await slideViewer.findElement(By.css('.elte-slide-stage'));
+    await driver.actions().move({origin:slideStage,x:-30,y:0}).click().perform();
     assert.equal(await pageNumber.getProperty('value'),'13');
     assert.equal(await slideTitle.getText(),'Another deck');
-    await driver.actions().sendKeys(Key.ARROW_RIGHT).perform();
+    await driver.actions().move({origin:slideStage,x:30,y:0}).click().perform();
     assert.equal(await pageNumber.getProperty('value'),'1');
     assert.equal(await slideTitle.getText(),'Alapvető tudnivalók');
     await driver.actions().sendKeys(Key.ARROW_RIGHT,Key.ARROW_RIGHT,Key.ARROW_RIGHT).perform();
@@ -215,18 +224,21 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     await driver.actions().move({x:5,y:5}).click().perform();
     await driver.wait(until.stalenessOf(slideViewer),10000);
     assert.equal(await dialog.isDisplayed(),false);
-    assert.equal(loginChecks,7);
-    loginReplies=[200];
+    loginReplies=[302];
+    await driver.executeScript(()=>document.dispatchEvent(new Event('visibilitychange')));
+    await driver.wait(until.elementLocated(By.css(loginControl+' > a')),10000);
     await driver.findElement(By.id('second-deck')).click();
     const secondViewer=await driver.wait(until.elementLocated(By.css('#elte-extras-slide-viewer[open]')),10000);
     assert.equal(await secondViewer.findElement(By.css('input')).getProperty('value'),'13');
     assert.equal(await secondViewer.findElement(By.css('strong')).getText(),'Another deck');
+    assert.equal(await driver.findElement(By.css(loginControl+' > span')).getText(),'BEJELENTKEZVE');
+    assert.equal(await dialog.isDisplayed(),false);
     await driver.actions().sendKeys(Key.ESCAPE).perform();
     await driver.wait(until.stalenessOf(secondViewer),10000);
     loginReplies=[503,503];
     await driver.executeScript(()=>document.dispatchEvent(new Event('visibilitychange')));
     await driver.wait(until.elementIsNotVisible(driver.findElement(By.css(loginControl))),10000);
-    assert.equal(loginChecks,10);
+    assert.equal(loginChecks,6);
     assert.equal(ssoVisits,1);
     assert.deepEqual(networkErrors,[]);
     // Firefox blocks WebDriver's ordinary navigation to extension origins.
@@ -255,8 +267,24 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     await driver.findElement(By.id('details-toggle')).click();
     assert.equal(await driver.findElement(By.id('details')).isDisplayed(),true);
     assert.equal(await driver.findElement(By.id('status')).getText(),'');
+
+    // Download last, since Firefox can move focus to its native download UI.
+    loginReplies=Array(6).fill(200);
+    await driver.switchTo().window(windowsBeforeLogin[0]);
+    await driver.get(klettner+'/?p=722&download-test');
+    await driver.wait(until.elementLocated(By.css(loginControl+' > span')),10000);
+    await driver.findElement(By.id('second-deck')).click();
+    const downloadButton=await driver.wait(until.elementLocated(By.css('#elte-extras-slide-viewer[open] button[aria-label="PDF letöltése"]')),10000);
+    await downloadButton.click();
+    const pdf=path.join(folder,'Klettner-diák.pdf');
+    await driver.wait(()=>fs.existsSync(pdf) && fs.readFileSync(pdf).toString('latin1').endsWith('%%EOF\n'),15000,'The PDF should download through Firefox');
+    const pdfContents=fs.readFileSync(pdf).toString('latin1');
+    assert.match(pdfContents,/^%PDF-1\.4/);
+    assert.match(pdfContents,/\/Type \/Pages \/Count 13\b/);
+    assert(!slideRequests.has('/Downloads/progptin/dia1/Dia14.JPG'));
+    assert.deepEqual(networkErrors,[]);
     await driver.uninstallAddon(addonId);
-    console.log('PASS: Firefox startup, sidebar controls and persistence, embedded login and session retries, popup settings');
+    console.log('PASS: Firefox startup, sidebar controls and persistence, embedded login and session retries, slide PDF download, popup settings');
   } finally {
     if(driver) await driver.quit();
     assert.equal(path.dirname(folder),path.resolve(os.tmpdir()));
