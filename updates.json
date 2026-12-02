@@ -31,6 +31,16 @@
               "strict_min_version": "128.0"
             }
           }
+        },
+        {
+          "version": "1.14.0",
+          "update_link": "https://github.com/mezozoltan/elte-extras/releases/download/v1.14.0/elte-extras-1.14.0.xpi",
+          "update_hash": "sha256:d4093ade5b7baeb26e72aae19680613bad91d501ce44f1bbb36dc428349bd5a4",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "128.0"
+            }
+          }
         }
       ]
     }
