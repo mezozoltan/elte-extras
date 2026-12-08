@@ -11,7 +11,8 @@ You can disable the changes made to the sites separately in the extension’s to
 - History toggle in the header.
 - Search saved structograms by name, UUID, or date.
 - Reuses the editor's login session. Passwords are never requested by the extension.
-- First-save naming dialog for new documents.
+- Stuki saves immediately using the diagram’s existing name.
+- Stuki’s **History** and Specifikáció’s **H** panel include local copies. After you sign in once, the editors can save to this browser if the ELTE save service is unavailable.
 - Progenv sidebar dropdowns show each course and group, with direct topic links, task counts, scores, and deadlines.
 - Hints on failed Progenv tests when output differs only in characters invisible by just looking.
 - Draggable divider between the specification editor's Specification and Data columns.
@@ -76,7 +77,7 @@ This feature reads only test results already rendered in the page. It makes no n
 
 ## API and privacy
 
-Stuki and Specifikáció keep read-only copies of saved documents in the browser. **Helyi mentések** opens the available copies. Saved UUID links check ELTE first and can open a local copy during an outage. While that copy is open, the extension checks whether ELTE can serve the document again and reloads when it can. Open the editors while signed in to let the extension collect copies. It can cache documents the server returns in its list, plus documents you open or save. The editor site and its assets must still load.
+Open Stuki’s **History** or Specifikáció’s **H** panel to find browser copies alongside server history. Open any entry in the editor to continue editing it. After you’ve signed in on this browser, a save can fall back to local storage during an outage. The save toolbar shows **Helyben mentve** when that happens. Those versions stay in this browser. Once ELTE is available, reload the editor and use **Save** again to save a server copy. The editor site and its assets must still load.
 
 The extension runs on the Structogram and Specification editors, Progenv, and supported Klettner course pages. Stuki history reads:
 
@@ -89,7 +90,7 @@ On supported pages at `https://klettner.web.elte.hu`, the extension checks the s
 
 Open a protected slide deck to use the slide viewer. Use the left and right arrows to move between slides, or type a page number to jump to it. The viewer preloads nearby slides.
 
-There is no telemetry, deletion, or account-management functionality. When you explicitly confirm a first save, the extension renames the first function through the editor’s own controls and invokes its existing Save action. The editor then performs its normal authenticated `POST /structograms`; the extension does not construct a separate save request. The list endpoint already exists, the extension just adds a button for it.
+Stuki uses the editor’s existing **Save** action and keeps the diagram’s current function names. The extension stores browser copies by editor and account in IndexedDB.
 
 This is an independent extension, not an official ELTE add-on. The original site's bundled code and CSS are not included in this repository.
 

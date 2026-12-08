@@ -1,63 +1,47 @@
 (() => {
   'use strict';
-  // Runs before either editor starts its API requests, in the same network context.
+  if (window.parent !== window) return;
+
   const stuki = location.pathname.startsWith('/stuki');
-  if (window.parent !== window) {
-    const prefix = '#elte-local-copy=';
-    if (stuki && location.hash.startsWith(prefix)) {
-      const url = new URL(location.href);
-      const encoded = new URLSearchParams(url.hash.slice(1)).get('elte-local-copy');
-      url.searchParams.set('data',encoded);
-      url.hash = '';
-      function preventReferrers() {
-        if (!document.head) return false;
-        const policy = document.createElement('meta');
-        policy.name = 'referrer';
-        policy.content = 'no-referrer';
-        document.head.prepend(policy);
-        return true;
-      }
-      if (!preventReferrers()) {
-        const observer = new MutationObserver(()=>{ if (preventReferrers()) observer.disconnect(); });
-        observer.observe(document,{childList:true,subtree:true});
-      }
-      history.replaceState(null,'',url);
-    }
-    return;
-  }
   const resource = stuki ? 'structograms' : 'specifications';
   const api = 'https://webprogramozas.inf.elte.hu';
   const accountURL = `${api}:3000/me`;
   const collectionURL = `${api}:3001/${resource}`;
   const nativeFetch = window.fetch.bind(window);
-  const enabled = new Promise(resolve=>{
-    const timer = setTimeout(()=>resolve(false),2000);
-    window.addEventListener('elte-extras-offline-setting',event=>{
+  const localPrefix = 'local-';
+  // The sites require an access token before they will load a UUID. This value stays in the page.
+  const localToken = 'elte-extras-local';
+  const ownerKey = `elte-extras:${resource}:offline-owner`;
+  const validId = id => typeof id === 'string' && /^[\w-]{1,128}$/.test(id);
+  const isLocal = id => typeof id === 'string' && id.startsWith(localPrefix);
+  const changedEvent = 'elte-extras-editor-history';
+  const refreshEvent = 'elte-extras-editor-history-refresh';
+
+  const enabled = new Promise(resolve => {
+    const timer = setTimeout(() => resolve(false),2000);
+    window.addEventListener('elte-extras-offline-setting',event => {
       clearTimeout(timer);
       resolve(event.detail === true);
     },{once:true});
   });
-  const uuid = new URLSearchParams(location.search).get('uuid');
-  const sharedData = new URLSearchParams(location.search).get('data');
-  const validId = id => typeof id === 'string' && /^[\w-]{1,128}$/.test(id);
-  let database;
-  let gallery;
-  const ownerKey = `elte-extras:${resource}:offline-owner`;
-  let owner;
+  let owner, token, database, remoteRows = [], listError = '', listRequest, publication = 0, sessionVersion = 0;
   try { owner = localStorage.getItem(ownerKey); } catch { /* Storage may be disabled. */ }
 
   function store(mode,operation) {
-    database ??= new Promise((resolve,reject)=>{
+    database ??= new Promise((resolve,reject) => {
       const request = indexedDB.open('elte-extras-local-editors',1);
-      request.onupgradeneeded = ()=>request.result.createObjectStore('documents',{keyPath:'key'});
-      request.onsuccess = ()=>resolve(request.result);
-      request.onerror = ()=>reject(request.error);
-    });
-    return database.then(db=>new Promise((resolve,reject)=>{
+      request.onupgradeneeded = () => request.result.createObjectStore('documents',{keyPath:'key'});
+      request.onsuccess = () => {
+        request.result.onversionchange = () => { request.result.close(); database = null; };
+        resolve(request.result);
+      };
+      request.onerror = () => reject(request.error);
+    }).catch(error => { database = null; throw error; });
+    return database.then(db => new Promise((resolve,reject) => {
       const tx = db.transaction('documents',mode);
       const request = operation(tx.objectStore('documents'));
-      tx.oncomplete = ()=>resolve(request.result);
-      tx.onabort = ()=>reject(tx.error);
+      tx.oncomplete = () => resolve(request.result);
+      tx.onabort = () => reject(tx.error);
     }));
   }
 
@@ -70,249 +54,355 @@
     return null;
   }
 
-  function cache(rows, account = owner) {
-    if (!account) return Promise.resolve();
-    return store('readwrite',table=>{
-      let request;
-      for (const row of rows) {
-        const data = documentData(row?.data);
-        if (!data || !validId(row.uuid)) continue;
-        request = table.put({key:`${resource}:${account}:${row.uuid}`, resource, owner:account,
-          uuid:row.uuid, name:typeof row.name === 'string' ? row.name : '', data});
-      }
-      return request ?? table.count();
+  const key = (account,id) => `${resource}:${account}:${id}`;
+  function read(account,id) {
+    if (!account) return Promise.resolve(null);
+    return store('readonly',table => table.get(key(account,id))).catch(() => null);
+  }
+
+  function cache(account,row) {
+    const data = documentData(row?.data);
+    if (!account || !data || !validId(row.uuid)) return Promise.resolve();
+    return store('readwrite',table => {
+      const documentKey = key(account,row.uuid);
+      const existing = table.get(documentKey);
+      existing.onsuccess = () => {
+        const previous = existing.result;
+        table.put({
+          key:documentKey, resource, owner:account, uuid:row.uuid,
+          id:row.id ?? previous?.id ?? row.uuid,
+          prev_id:isLocal(previous?.prev_id) ? previous.prev_id : row.prev_id ?? previous?.prev_id ?? null,
+          created_at:row.created_at ?? previous?.created_at,
+          neptun:row.neptun ?? previous?.neptun, name:row.name ?? previous?.name,
+          other_data:row.other_data ?? previous?.other_data, data
+        });
+      };
+      return existing;
     });
   }
 
-  async function localDocuments() {
-    const rows = await store('readonly',table=>table.getAll());
-    return rows.filter(row=>row.resource === resource && owner === row.owner);
+  function metadata(row) {
+    const name = typeof row.name === 'string' && row.name.trim();
+    const names = stuki && documentData(row.data)?.structograms
+      .map(item => item?.name).filter(value => typeof value === 'string' && value.trim()).join(' · ');
+    return {
+      uuid:row.uuid, id:row.id, prev_id:row.prev_id, created_at:row.created_at,
+      name:name || names || '', local:row.local === true
+    };
   }
 
-  async function syncCollection(token, account) {
-    const headers = {Authorization:`Bearer ${token}`,Accept:'application/json'};
-    const response = await nativeFetch(collectionURL,{headers,signal:AbortSignal.timeout(10000)});
-    if (!response.ok) return;
-    const payload = await response.json();
-    const rows = Array.isArray(payload) ? payload : [payload?.[resource],payload?.items,payload?.data].find(Array.isArray);
-    if (!rows) return;
-    await cache(rows,account);
-    const cached = new Set((await localDocuments()).map(row=>row.uuid));
-    for (const row of rows) {
-      if (owner !== account) break;
-      if (!validId(row?.uuid) || cached.has(row.uuid)) continue;
-      try {
-        const response = await nativeFetch(`${collectionURL}/${row.uuid}`,{headers,signal:AbortSignal.timeout(5000)});
-        if (response.ok) await cache([await response.json()],account);
-        else if (response.status >= 500 || response.status === 401) break;
-      } catch { break; }
-    }
-  }
-
-  function showCopy(row) {
-    if (!stuki) {
-      const body = document.createElement('section');
-      for (const [name,value] of [['Specifikáció',row.data.specification],
-        ...row.data.tests.map((test,index)=>[test?.name || `Teszt ${index + 1}`,test?.data ?? ''])]) {
-        const heading = document.createElement('h3');
-        const text = document.createElement('pre');
-        heading.textContent = name;
-        text.textContent = String(value);
-        body.append(heading,text);
-      }
-      return body;
-    }
-    const frame = document.createElement('iframe');
-    frame.title = row.name || 'Struktogram';
-    frame.referrerPolicy = 'no-referrer';
-    frame.style.cssText = 'display:block;width:100%;height:70vh;border:0;background:white';
-    frame.addEventListener('load',()=>{
-      if (!frame.isConnected) return;
-      const doc = frame.contentDocument;
-      if (!doc?.head) return;
-      const style = doc.createElement('style');
-      style.textContent = '#app :is(header,.help,.menu), dialog { display:none!important; } #app { pointer-events:none; }';
-      doc.head.append(style);
-      const hideLogin = ()=>doc.querySelectorAll('dialog[open]').forEach(dialog=>dialog.close());
-      hideLogin();
-      const observer = new MutationObserver(hideLogin);
-      observer.observe(doc.body,{subtree:true,childList:true,attributes:true,attributeFilter:['open']});
-      frame.closest('dialog')?.addEventListener('close',()=>observer.disconnect(),{once:true});
-      const app = doc.querySelector('#app');
-      if (app) app.inert = true;
-      doc.addEventListener('keydown',event=>event.stopImmediatePropagation(),true);
-    });
-    void (async()=>{
-      const stream = new Blob([JSON.stringify(row.data)]).stream().pipeThrough(new CompressionStream('gzip'));
-      const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
-      let binary = '';
-      for (let index = 0; index < bytes.length; index += 8192) binary += String.fromCharCode(...bytes.subarray(index,index + 8192));
-      const url = new URL(location.pathname,location.origin);
-      url.hash = `elte-local-copy=${encodeURIComponent(btoa(binary))}`;
-      frame.src = url;
-    })().catch(()=>frame.replaceWith(document.createTextNode('A helyi struktogram nem nyitható meg.')));
-    return frame;
-  }
-
-  function whenReady(callback) {
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded',callback,{once:true});
-    else callback();
-  }
-
-  async function openLocal(id, autoRetry = false) {
-    const rows = await localDocuments();
-    const selected = id ? rows.find(row=>row.uuid === id) : autoRetry && sharedData ? await readSharedCopy() : null;
-    if (!selected && (id || !rows.length)) return false;
-    whenReady(()=>{
-      if (gallery?.open) return;
-      gallery = document.createElement('dialog');
-      gallery.setAttribute('aria-label','Helyi mentések');
-      gallery.style.cssText = 'width:min(920px,90vw);max-height:90vh;padding:18px;background:Canvas;color:CanvasText;border:1px solid';
-      const title = document.createElement('h2');
-      title.textContent = selected ? selected.name || 'Helyi másolat' : 'Helyi mentések';
-      const notice = document.createElement('p');
-      notice.textContent = autoRetry ? 'Helyi, csak olvasható másolat. A szerver elérhetőségét újra ellenőrizzük.' : 'Helyi, csak olvasható másolatok.';
-      const close = document.createElement('button');
-      close.type = 'button';
-      close.textContent = 'Bezárás';
-      close.onclick = ()=>gallery.close();
-      gallery.append(title,notice,close);
-      if (selected) gallery.append(showCopy(selected));
-      else {
-        const list = document.createElement('ul');
-        for (const row of rows) {
-          const li = document.createElement('li');
-          const link = document.createElement('a');
-          const url = new URL(location.pathname,location.origin);
-          url.searchParams.set('uuid',row.uuid);
-          link.href = url;
-          link.textContent = row.name || (stuki ? 'Main' : 'Specifikáció');
-          li.append(link);
-          list.append(li);
-        }
-        gallery.append(list);
-      }
-      const panel = gallery;
-      let retrying = false;
-      async function retry() {
-        if (retrying || !panel.open || !autoRetry) return;
-        retrying = true;
-        try {
-          const me = await nativeFetch(accountURL,{credentials:'include',cache:'no-store',signal:AbortSignal.timeout(5000)});
-          if (!me.ok) return;
-          const {accessToken,user} = await me.json();
-          if (!accessToken) return;
-          if (!selected?.uuid) { if (panel.open) location.reload(); return; }
-          if (selected.owner !== String(user?.sub ?? user?.neptun ?? '')) return;
-          const response = await nativeFetch(`${collectionURL}/${selected.uuid}`,{
-            headers:{Authorization:`Bearer ${accessToken}`,Accept:'application/json'},cache:'no-store',signal:AbortSignal.timeout(5000)
-          });
-          if (response.ok && documentData((await response.json()).data) && panel.open) location.reload();
-        } catch { /* Keep the local copy visible until the saved document can be read. */ }
-        finally { retrying = false; }
-      }
-      const timer = setInterval(retry,30000);
-      window.addEventListener('online',retry);
-      panel.addEventListener('close',()=>{
-        clearInterval(timer);
-        window.removeEventListener('online',retry);
-        panel.remove();
-        if (autoRetry && selected) location.assign(location.pathname);
-      },{once:true});
-      document.body.append(panel);
-      panel.addEventListener('keydown',event=>event.stopPropagation());
-      // The native login dialog may open after its authentication promise resolves.
-      setTimeout(()=>{ if (panel.isConnected) panel.showModal(); },0);
-    });
-    return selected ?? true;
-  }
-
-  async function readSharedCopy() {
+  async function publish() {
+    const mine = ++publication;
+    const account = owner;
+    const rows = new Map(remoteRows.map(row => [row.uuid,metadata(row)]));
+    let error = listError;
     try {
-      const binary = atob(sharedData);
-      const bytes = Uint8Array.from(binary,character=>character.charCodeAt(0));
-      let data;
-      if (bytes[0] === 31 && bytes[1] === 139) {
-        const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-        data = await new Response(stream).json();
-      } else if (!stuki) data = JSON.parse(decodeURIComponent(binary));
-      const valid = documentData(data);
-      return valid ? {data:valid} : null;
-    } catch { return null; }
+      if (account) {
+        const prefix = key(account,'');
+        const range = IDBKeyRange.bound(prefix,prefix + '\uffff');
+        const copies = await store('readonly',table => table.getAll(range));
+        for (const copy of copies) {
+          if (copy.owner !== account || copy.resource !== resource || !validId(copy.uuid) || !documentData(copy.data)) continue;
+          const remote = rows.get(copy.uuid);
+          const local = metadata(copy);
+          // v1.14 cached the UUID and data but did not keep version IDs or dates.
+          rows.set(copy.uuid,remote ? {
+            ...remote, name:remote.name || local.name, local:false,
+            prev_id:isLocal(copy.prev_id) ? copy.prev_id : remote.prev_id
+          } : {...local,local:true});
+        }
+      }
+    } catch { error = 'A böngésző helyi mentései nem érhetők el.'; }
+    if (mine !== publication || account !== owner) return;
+    const entries = [...rows.values()];
+    window.dispatchEvent(new CustomEvent(changedEvent,{detail:JSON.stringify({entries,error})}));
+    if (!stuki) renderSpeci(entries,error);
   }
 
-  let synced = false;
+  function renderSpeci(entries,error) {
+    const container = document.getElementById('specification-history');
+    if (!container) return;
+    const list = document.createElement('ul');
+    list.className = 'divide-y divide-slate-500';
+    const active = new URLSearchParams(location.search).get('uuid');
+    entries.sort((a,b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
+    for (const row of entries) {
+      const item = document.createElement('li');
+      item.className = 'py-2';
+      const link = document.createElement('a');
+      link.className = 'underline break-words';
+      const url = new URL(location.pathname,location.origin);
+      url.searchParams.set('uuid',row.uuid);
+      link.href = url;
+      link.textContent = row.name || 'Specifikáció';
+      if (row.uuid === active) link.setAttribute('aria-current','page');
+      item.append(link);
+      const date = row.created_at && new Date(row.created_at);
+      const details = [date && !Number.isNaN(date.getTime()) ? date.toLocaleString('hu-HU') : '',
+        row.local ? 'Helyi mentés' : ''].filter(Boolean);
+      if (details.length) {
+        const caption = document.createElement('small');
+        caption.className = 'block';
+        caption.textContent = details.join(' · ');
+        item.append(caption);
+      }
+      list.append(item);
+    }
+    container.replaceChildren(list);
+    if (error || !entries.length) {
+      const status = document.createElement('p');
+      status.setAttribute('role','status');
+      status.textContent = error || 'Nincs megjeleníthető mentés.';
+      container.prepend(status);
+    }
+  }
+
+  function fetchTimed(input,init,ms = 10000) {
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+    const timeout = AbortSignal.timeout(ms);
+    return nativeFetch(input,{...init,signal:signal ? AbortSignal.any([signal,timeout]) : timeout});
+  }
+
+  function refreshHistory() {
+    if (!token || listRequest) return publish();
+    const account = owner;
+    const accessToken = token;
+    const headers = {Authorization:`Bearer ${accessToken}`,Accept:'application/json'};
+    const contextMatches = () => account === owner && accessToken === token;
+    const request = (async () => {
+      let rows;
+      try {
+        const response = await fetchTimed(collectionURL,{headers,cache:'no-store'});
+        if (!response.ok) throw new Error(`A szerver mentési előzményei nem érhetők el (HTTP ${response.status}).`);
+        const payload = await response.json();
+        rows = Array.isArray(payload) ? payload : [payload?.[resource],payload?.items,payload?.data].find(Array.isArray);
+        if (!rows) throw new Error('A szerver válasza nem tartalmaz mentéslistát.');
+        rows = rows.filter(row => validId(row?.uuid));
+      } catch (error) {
+        if (contextMatches()) {
+          listError = error instanceof TypeError || error.name === 'TimeoutError'
+            ? 'A szerver mentési előzményei nem érhetők el.' : error.message;
+          await publish();
+        }
+        return;
+      }
+      if (!contextMatches()) return;
+      remoteRows = rows;
+      listError = '';
+      await publish();
+      for (const row of rows) {
+        if (!contextMatches()) break;
+        try {
+          if (documentData(row.data)) await cache(account,row);
+          else if (!await read(account,row.uuid)) {
+            const response = await fetchTimed(`${collectionURL}/${row.uuid}`,{headers},5000);
+            if (response.ok) await cache(account,{...row,...await response.json()});
+            else if ([401,403,429].includes(response.status) || response.status >= 500) break;
+          }
+        } catch { break; }
+      }
+    })();
+    listRequest = request;
+    return request.finally(() => { if (listRequest === request) listRequest = null; });
+  }
+
+  function setSession(account,accessToken,persist = true) {
+    if (account !== owner || accessToken !== token) {
+      remoteRows = [];
+      listRequest = null;
+    }
+    owner = account;
+    token = accessToken;
+    listError = token ? '' : 'A szerver mentési előzményei nem érhetők el.';
+    if (persist) {
+      try {
+        if (owner) localStorage.setItem(ownerKey,owner);
+        else localStorage.removeItem(ownerKey);
+      } catch { /* Keep the current tab usable even when localStorage is blocked. */ }
+    }
+    void publish();
+  }
+
+  function saveStatus(message) {
+    const anchor = stuki ? document.querySelector('#app header > nav') : document.getElementById('save')?.parentElement;
+    if (!anchor) return;
+    let status = document.getElementById('elte-extras-save-status');
+    if (!status) {
+      status = document.createElement('span');
+      status.id = 'elte-extras-save-status';
+      status.setAttribute('role','status');
+      status.style.cssText = 'align-self:center;padding:0 .4em;font-size:.85em';
+      if (stuki) anchor.append(status);
+      else anchor.after(status);
+    }
+    status.textContent = message;
+    status.hidden = !message;
+  }
+
+  async function save(input,init,account,authorization,signal) {
+    let payload;
+    try {
+      const body = init?.body ?? (input instanceof Request ? await input.clone().text() : null);
+      payload = JSON.parse(body);
+    } catch { /* Leave unfamiliar request formats to the site. */ }
+    if (!account || !documentData(payload?.data) || signal?.aborted) {
+      if (authorization === `Bearer ${localToken}`) return new Response(null,{status:503});
+      return nativeFetch(input,init);
+    }
+
+    const localSession = authorization === `Bearer ${localToken}`;
+    if (!localSession && (!token || authorization !== `Bearer ${token}`)) {
+      saveStatus('A munkamenet megváltozott. Töltsd újra az oldalt a mentés előtt.');
+      return new Response(null,{status:401});
+    }
+    let response, failure;
+    if (!localSession) {
+      let requestInit = init;
+      if (isLocal(payload.prev_id)) {
+        let parent = payload.prev_id;
+        const seen = new Set();
+        while (isLocal(parent) && !seen.has(parent)) {
+          seen.add(parent);
+          parent = (await read(account,parent))?.prev_id ?? null;
+        }
+        requestInit = {...init,body:JSON.stringify({...payload,prev_id:isLocal(parent) ? null : parent})};
+      }
+      try {
+        response = await fetchTimed(input,requestInit);
+        if (response.ok) {
+          const saved = await response.clone().json().catch(() => null);
+          if (validId(saved?.uuid)) {
+            const row = {...payload, ...saved, data:documentData(saved.data) || documentData(payload.data)};
+            if (isLocal(payload.prev_id)) row.prev_id = payload.prev_id;
+            await cache(account,row).catch(() => {});
+            if (owner === account) {
+              remoteRows = [row,...remoteRows.filter(entry => entry.uuid !== row.uuid)];
+              saveStatus('');
+              void publish();
+            }
+            return response;
+          }
+        } else if (![401,403,408,429].includes(response.status) && response.status < 500) {
+          saveStatus(`A szerver elutasította a mentést (HTTP ${response.status}).`);
+          return response;
+        }
+      } catch (error) { failure = error; }
+    }
+    if (signal?.aborted) throw signal.reason;
+    if (account === owner) {
+      const uuid = localPrefix + crypto.randomUUID();
+      const saved = {...payload,id:uuid,uuid,neptun:account,created_at:new Date().toISOString()};
+      try {
+        await cache(account,saved);
+        saveStatus('Helyben mentve');
+        void publish();
+        return Response.json(saved);
+      } catch {
+        saveStatus('A helyi mentés sikertelen. Ellenőrizd a böngésző tárhelyét.');
+      }
+    }
+    if (failure) throw failure;
+    return response && !response.ok ? response : new Response(null,{status:503});
+  }
+
   window.fetch = async function(input,init) {
-    const url = new URL(input instanceof Request ? input.url : input,location.href);
-    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const request = input instanceof Request ? input : null;
+    const url = new URL(request ? request.url : input,location.href);
+    const method = (init?.method ?? request?.method ?? 'GET').toUpperCase();
     const target = url.origin + url.pathname;
     const isAccount = method === 'GET' && target === accountURL;
     const isLogout = method === 'POST' && target === `${api}:3000/auth/logout`;
     const isSave = method === 'POST' && target === collectionURL;
-    const id = target.startsWith(`${collectionURL}/`) ? url.pathname.split('/').pop() : null;
+    const isLog = !stuki && method === 'POST' && target === `${api}:3001/editor_logs`;
+    const id = target.startsWith(collectionURL + '/') ? target.slice(collectionURL.length + 1) : null;
     const isDocument = method === 'GET' && validId(id);
-    if ((!isAccount && !isSave && !isDocument && !isLogout) || !await enabled) return nativeFetch(input,init);
-    if (isLogout) {
-      const response = await nativeFetch(input,init);
-      if (response.ok) {
-        owner = undefined;
-        synced = false;
-        try { localStorage.removeItem(ownerKey); } catch { /* Storage may be disabled. */ }
-      }
-      return response;
-    }
+    if ((!isAccount && !isLogout && !isSave && !isDocument && !isLog) || !await enabled) return nativeFetch(input,init);
+    const authorization = new Headers(init?.headers ?? request?.headers).get('Authorization');
+    const signal = init?.signal ?? request?.signal;
     const account = owner;
-    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    let response;
-    try {
-      const timeout = AbortSignal.timeout(10000);
-      response = isSave ? await nativeFetch(input,init) : await nativeFetch(input,{...init,signal:signal ? AbortSignal.any([signal,timeout]) : timeout});
-    } catch (error) {
-      if (!signal?.aborted && (isAccount || isDocument)) {
-        const found = await openLocal(isDocument ? id : uuid,true).catch(()=>false);
-        if (found && isDocument) return localResponse(found);
+    const version = sessionVersion;
+
+    if (isLogout) {
+      sessionVersion++;
+      setSession(null,null);
+      try {
+        return await fetchTimed(input,init);
+      } catch {
+        // Both editors clear their UI session only after the logout promise resolves.
+        return new Response(null,{status:204});
       }
-      throw error;
+    }
+    if (isLog) {
+      let specification;
+      try {
+        const body = init?.body ?? (request && await request.clone().text());
+        specification = JSON.parse(body)?.specification_id;
+      } catch { /* Leave unfamiliar request formats to the site. */ }
+      if (isLocal(specification) || authorization === `Bearer ${localToken}`) return new Response(null,{status:204});
+      return fetchTimed(input,init);
+    }
+    if (isSave) return save(input,init,account,authorization,signal);
+
+    if (isDocument && (isLocal(id) || authorization === `Bearer ${localToken}`)) {
+      const copy = await read(account,id);
+      return copy && account === owner ? copyResponse(copy) : new Response(null,{status:404});
     }
 
-    if (isAccount && response.ok) {
-      const session = await response.clone().json().catch(()=>null);
-      const account = String(session?.user?.sub ?? session?.user?.neptun ?? '');
-      if (account && session?.accessToken) {
-        owner = account;
-        try { localStorage.setItem(ownerKey,account); } catch { /* Storage may be disabled. */ }
+    let response, failure;
+    try { response = await fetchTimed(input,init); }
+    catch (error) { failure = error; }
+    if (signal?.aborted) throw signal.reason;
+    if (isAccount) {
+      if (version !== sessionVersion) return new Response(null,{status:401});
+      const session = response?.ok ? await response.clone().json().catch(() => null) : null;
+      const identity = String(session?.user?.sub ?? session?.user?.neptun ?? '');
+      if (identity && session.accessToken) {
+        setSession(identity,session.accessToken);
+        void refreshHistory();
+        return response;
       }
-      if (account && session?.accessToken && synced !== account) {
-        synced = account;
-        void syncCollection(session.accessToken,account).catch(()=>{});
+      // A server-confirmed different identity must never inherit the previous account's copies.
+      if (identity && identity !== owner) setSession(null,null);
+      else if (account === owner && account && (failure || !response?.ok || !session?.accessToken)) {
+        setSession(account,null);
+        return Response.json({user:{sub:account,neptun:account},accessToken:localToken});
       }
-      if (!session?.accessToken) await openLocal(uuid,true).catch(()=>false);
-    } else if (isAccount) await openLocal(uuid,true).catch(()=>false);
-    if ((isDocument || isSave) && response.ok) {
-      void response.clone().json().then(row=>cache([row],account)).catch(()=>{});
-    } else if (isDocument) {
-      const found = await openLocal(id,true).catch(()=>false);
-      if (found) return localResponse(found);
+    } else if (account && account === owner) {
+      if (response?.ok) {
+        const row = await response.clone().json().catch(() => null);
+        if (documentData(row?.data)) {
+          if (row.uuid === id) await cache(account,row).catch(() => {});
+          return response;
+        }
+      }
+      const copy = await read(account,id);
+      if (copy && account === owner) return copyResponse(copy);
     }
+    if (failure) throw failure;
     return response;
   };
 
-  function localResponse(row) {
-    // Supply the saved data to keep Specifikáció from redirecting away from the UUID.
-    return Response.json({uuid:row.uuid,name:row.name,data:row.data});
+  function copyResponse(row) {
+    return Response.json({
+      uuid:row.uuid, id:row.id ?? row.uuid, prev_id:row.prev_id ?? null, created_at:row.created_at,
+      name:row.name ?? '', neptun:row.neptun ?? row.owner, other_data:row.other_data, data:row.data
+    });
   }
 
-  void enabled.then(on=>{
+  window.addEventListener(refreshEvent,async () => { if (await enabled) void refreshHistory(); });
+
+  void enabled.then(on => {
     if (!on) return;
-    whenReady(()=>{
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = 'Helyi mentések';
-      button.style.cssText = 'position:fixed;bottom:12px;right:12px;z-index:1000;padding:6px 10px';
-      button.onclick = async()=>{
-        if (!await openLocal(null).catch(()=>false)) button.textContent = 'Nincs helyi mentés';
-      };
-      document.body.append(button);
+    document.addEventListener('change',event => {
+      if (!stuki && event.target.id === 'show-history' && event.target.checked) void refreshHistory();
     });
+    window.addEventListener('storage',event => {
+      if (event.key === ownerKey && event.newValue !== owner) {
+        sessionVersion++;
+        setSession(null,null,false);
+      }
+    });
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded',() => void publish(),{once:true});
+    else void publish();
   });
 })();

@@ -47,11 +47,74 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     const klettner='https://klettner.web.elte.hu';
     const sso='https://idp.elte.hu';
     let loginReplies=[302], loginChecks=0, ssoVisits=0;
-    let slidesAccessible=false;
+    let slidesAccessible=false, rejectSlideHead=false;
     const loginTrace=[];
     const slideRequests=new Set();
     const sampleImage=fs.readFileSync(path.join(root,'icons/klettner.jpg')).toString('base64');
+    let editorOffline=false, specificationPosts=0;
+    const speci='https://progalap.elte.hu/specifikacio/';
+    const editorAPI='https://webprogramozas.inf.elte.hu';
+    const cachedSpec={uuid:'older-copy',name:'Meglévő helyi mentés',data:{specification:'Régi specifikáció',tests:[]}};
     await network.beforeRequestSent(async event=>{
+      if(event.request.url.startsWith(speci) || event.request.url.startsWith(editorAPI+':')) {
+        try {
+          const url=new URL(event.request.url);
+          const method=event.request.method;
+          let status=200, type='application/json', payload={};
+          if(url.hostname==='progalap.elte.hu') {
+            type='text/html; charset=utf-8';
+            payload=`<!doctype html><meta charset="utf-8">
+              <label>H<input id="show-history" type="checkbox"></label>
+              <div id="history-container" hidden><div id="specification-history"></div></div>
+              <textarea aria-label="Specification"></textarea><div><button id="save" disabled>Save</button></div>
+              <script>
+                const api='${editorAPI}';
+                const input=document.querySelector('textarea');
+                const save=document.querySelector('#save');
+                document.querySelector('#show-history').onchange=event=>{
+                  document.querySelector('#history-container').hidden=!event.target.checked;
+                };
+                (async()=>{
+                  const me=await fetch(api+':3000/me',{credentials:'include'}).then(response=>response.json());
+                  const headers={Authorization:'Bearer '+me.accessToken,'Content-Type':'application/json'};
+                  const collection=api+':3001/specifications';
+                  const uuid=new URLSearchParams(location.search).get('uuid');
+                  if(uuid) {
+                    const row=await fetch(collection+'/'+uuid,{headers}).then(response=>response.json());
+                    input.value=row.data.specification;
+                  }
+                  save.onclick=async()=>{
+                    const payload={name:'Teszt specifikáció',data:{specification:input.value,tests:[]}};
+                    const res=await fetch(collection,{method:'POST',headers,body:JSON.stringify(payload)});
+                    if(res.ok) history.replaceState(null,'','?uuid='+(await res.json()).uuid);
+                  };
+                  save.disabled=false;
+                })();
+              </script>`;
+          } else if(method==='OPTIONS') {
+            status=204;
+          } else if(url.pathname==='/me') {
+            status=editorOffline ? 503 : 200;
+            payload={user:{sub:'firefox-spec-test'},accessToken:'server-token'};
+          } else if(method==='POST') {
+            specificationPosts++;
+            status=503;
+          } else if(editorOffline) {
+            status=403;
+          } else {
+            payload=[cachedSpec];
+          }
+          const headers=Object.entries({
+            'Content-Type':type, 'Access-Control-Allow-Origin':new URL(speci).origin,
+            'Access-Control-Allow-Credentials':'true','Access-Control-Allow-Headers':'Authorization,Content-Type,Accept',
+            'Access-Control-Allow-Methods':'GET,POST,OPTIONS'
+          }).map(([name,value])=>new Header(name,new BytesValue('string',value)));
+          const reply=new ProvideResponseParameters(event.request.request).statusCode(status).headers(headers);
+          if(status!==204) reply.body(new BytesValue('string',type.startsWith('text/html') ? payload : JSON.stringify(payload)));
+          await network.provideResponse(reply);
+        } catch(error) {networkErrors.push(error.message);}
+        return;
+      }
       if(event.request.url.startsWith(sso+'/')) {
         try {
           ssoVisits++;
@@ -80,11 +143,11 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
             status=loginReplies.shift() ?? 500; type='text/plain';
             loginTrace.push({status, destination:event.request.headers.find(h=>h.name.toLowerCase()==='sec-fetch-dest')?.value.value});
             body=status===200?'Sikeres bejelentkezés!\nPlease return to the course page.':'';
-            if(status===200 && loginChecks===3) body=body.replace('é','\uFFFD');
+            if(status===200 && loginChecks===4) body=body.replace('é','\uFFFD');
           } else if(pathname==='/test-sso-complete') {
             status=302; body=''; loginReplies=[200]; slidesAccessible=true;
           } else if(pathname.startsWith('/Downloads/progptin/dia1/')) {
-            if (!slidesAccessible) { status=302; body=''; }
+            if (!slidesAccessible || (rejectSlideHead && event.request.method === 'HEAD')) { status=302; body=''; }
             else {
               slideRequests.add(pathname);
               type='image/jpeg';
@@ -119,6 +182,8 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     await network.addIntercept(new AddInterceptParameters('beforeRequestSent').urlPattern(new UrlPattern().protocol('https').hostname('progenv.inf.elte.hu')));
     await network.addIntercept(new AddInterceptParameters('beforeRequestSent').urlPattern(new UrlPattern().protocol('https').hostname('klettner.web.elte.hu')));
     await network.addIntercept(new AddInterceptParameters('beforeRequestSent').urlPattern(new UrlPattern().protocol('https').hostname('idp.elte.hu')));
+    await network.addIntercept(new AddInterceptParameters('beforeRequestSent').urlPattern(new UrlPattern().protocol('https').hostname('progalap.elte.hu')));
+    await network.addIntercept(new AddInterceptParameters('beforeRequestSent').urlPattern(new UrlPattern().protocol('https').hostname('webprogramozas.inf.elte.hu')));
     // Cold start: do not open the popup until the real content script has loaded.
     await driver.get('https://progenv.inf.elte.hu/hu');
     await driver.wait(until.elementLocated(By.css('.progenv-topic')),10000);
@@ -163,14 +228,14 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     await driver.findElement(By.id('public')).click();
     assert.equal(new URL(await driver.getCurrentUrl()).hash,'#public');
     assert.equal(loginChecks,1);
-    loginReplies=[302];
+    loginReplies=[302,302];
     const windowsBeforeLogin=await driver.getAllWindowHandles();
     await slide.click();
     const dialog=await driver.wait(until.elementLocated(By.css('#elte-extras-klettner-dialog[open]')),10000);
     assert.equal(await dialog.getCssValue('border-top-left-radius'),'0px');
     const viewer=await driver.findElement(By.css('output'));
     assert.equal(await viewer.getText(),'');
-    assert.deepEqual(await driver.executeScript(element=>Array.from(element.children,child=>child.tagName),dialog),['IFRAME']);
+    assert.deepEqual(await driver.executeScript(element=>Array.from(element.children,child=>child.tagName),dialog),['IFRAME','A']);
     assert.deepEqual(await driver.getAllWindowHandles(),windowsBeforeLogin);
     const frame=await dialog.findElement(By.css('iframe'));
     await driver.switchTo().frame(frame);
@@ -178,13 +243,13 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     await driver.switchTo().defaultContent();
     assert.equal(ssoVisits,1);
     await driver.executeScript(()=>document.dispatchEvent(new Event('visibilitychange')));
-    assert.equal(loginChecks,2,'Do not start another login probe while the dialog is open');
+    assert.equal(loginChecks,3,'Do not start another login probe on a visibility change while the dialog is open');
     await driver.switchTo().frame(frame);
     await finishLogin.click();
     await driver.switchTo().defaultContent();
     const loggedIn=await driver.wait(until.elementLocated(By.css(loginControl+' > span')),10000);
     assert.equal(await loggedIn.getText(),'BEJELENTKEZVE');
-    assert.equal(loginChecks,3,JSON.stringify(loginTrace));
+    assert.equal(loginChecks,4,JSON.stringify(loginTrace));
     await driver.wait(until.elementIsNotVisible(dialog),10000);
     await driver.wait(async()=>!(await dialog.findElements(By.css('iframe'))).length,10000);
     const slideViewer=await driver.wait(until.elementLocated(By.id('elte-extras-slide-viewer')),10000);
@@ -227,6 +292,7 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     loginReplies=[302];
     await driver.executeScript(()=>document.dispatchEvent(new Event('visibilitychange')));
     await driver.wait(until.elementLocated(By.css(loginControl+' > a')),10000);
+    rejectSlideHead=true;
     await driver.findElement(By.id('second-deck')).click();
     const secondViewer=await driver.wait(until.elementLocated(By.css('#elte-extras-slide-viewer[open]')),10000);
     assert.equal(await secondViewer.findElement(By.css('input')).getProperty('value'),'13');
@@ -238,8 +304,26 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     loginReplies=[503,503];
     await driver.executeScript(()=>document.dispatchEvent(new Event('visibilitychange')));
     await driver.wait(until.elementIsNotVisible(driver.findElement(By.css(loginControl))),10000);
-    assert.equal(loginChecks,6);
+    assert.equal(loginChecks,7);
     assert.equal(ssoVisits,1);
+    assert.deepEqual(networkErrors,[]);
+
+    await driver.get(speci);
+    const localHistory='#specification-history';
+    await driver.findElement(By.css('label[for="show-history"],label:has(#show-history)')).click();
+    await driver.wait(until.elementIsVisible(await driver.wait(until.elementLocated(By.css(localHistory+' a')),10000)),10000);
+    const specInput=await driver.findElement(By.css('textarea'));
+    await specInput.sendKeys('Helyben mentett specifikáció');
+    await driver.findElement(By.id('save')).click();
+    await driver.wait(until.urlContains('?uuid=local-'),10000);
+    await driver.wait(until.elementLocated(By.css(localHistory+' a[href*="uuid=local-"]')),10000);
+    assert.equal(specificationPosts,1);
+    const localSpecURL=await driver.getCurrentUrl();
+    editorOffline=true;
+    await driver.get(localSpecURL);
+    await driver.wait(async()=>await driver.findElement(By.css('textarea')).getProperty('value')==='Helyben mentett specifikáció',10000);
+    await driver.findElement(By.css('label:has(#show-history)')).click();
+    await driver.wait(until.elementLocated(By.css(localHistory+' a[href*="uuid=older-copy"]')),10000);
     assert.deepEqual(networkErrors,[]);
     // Firefox blocks WebDriver's ordinary navigation to extension origins.
     // Open a trusted tab through the browser UI in this disposable test profile.
@@ -284,7 +368,7 @@ with zipfile.ZipFile(sys.argv[2],'w',zipfile.ZIP_DEFLATED) as archive:
     assert(!slideRequests.has('/Downloads/progptin/dia1/Dia14.JPG'));
     assert.deepEqual(networkErrors,[]);
     await driver.uninstallAddon(addonId);
-    console.log('PASS: Firefox startup, sidebar controls and persistence, embedded login and session retries, slide PDF download, popup settings');
+    console.log('PASS: Firefox startup, sidebar controls, Klettner sign-in and PDF download, Speci local History and reload, popup settings');
   } finally {
     if(driver) await driver.quit();
     assert.equal(path.dirname(folder),path.resolve(os.tmpdir()));

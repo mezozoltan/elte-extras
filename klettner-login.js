@@ -21,11 +21,13 @@
     #elte-extras-klettner-login > a:focus-visible { outline:2px solid #fff; outline-offset:2px; }
     #elte-extras-klettner-dialog {
       position:fixed; inset:0; margin:auto; padding:0; box-sizing:border-box;
-      width:min(410px,calc(100vw - 24px)); height:min(450px,calc(100dvh - 24px));
+      width:min(410px,calc(100vw - 24px)); height:min(490px,calc(100dvh - 24px));
       border:0; border-radius:0; background:#fff; overflow:hidden;
     }
     #elte-extras-klettner-dialog::backdrop { background:#0009; }
-    #elte-extras-klettner-dialog iframe { display:block; width:100%; height:100%; border:0; }
+    #elte-extras-klettner-dialog iframe { display:block; width:100%; height:calc(100% - 40px); border:0; }
+    #elte-extras-klettner-dialog > a { display:block; padding:8px; text-align:center; }
+    #elte-extras-slide-viewer a { color:inherit; text-decoration:underline; }
     #elte-extras-slide-viewer {
       --slide-ratio:1.333333; --toolbar-height:36px;
       position:fixed; inset:0; margin:auto; padding:0; box-sizing:border-box;
@@ -82,9 +84,11 @@
   });
   let frame = null;
   let pendingSlide = null;
+  let loginPolling;
   dialog.addEventListener('close',()=>{
     if (dialog.open) return;
-    frame?.remove();
+    clearInterval(loginPolling);
+    dialog.replaceChildren();
     frame = null;
     pendingSlide = null;
   });
@@ -127,8 +131,16 @@
     });
     loginFrame.src = loginURL;
     frame = loginFrame;
-    dialog.append(loginFrame);
+    const alternate = document.createElement('a');
+    alternate.href = loginURL;
+    alternate.target = '_blank';
+    alternate.rel = 'noopener';
+    alternate.textContent = 'Bejelentkezés új lapon';
+    dialog.replaceChildren(loginFrame,alternate);
     dialog.showModal();
+    clearInterval(loginPolling);
+    // An iframe blocked by the identity provider cannot report a successful login.
+    loginPolling = setInterval(() => { if (dialog.open) refresh(true); },4000);
   }
 
   function makeSlidePdf(slides) {
@@ -209,7 +221,7 @@
   function openSlides(link) {
     const group = link.dataset.slbGroup;
     const links = Array.from(link.closest('.entry-content').querySelectorAll('a[href]'))
-      .filter(page=>isSlide(page) && page.dataset.slbGroup === group);
+      .filter(page=>isSlide(page) && (group ? page.dataset.slbGroup === group : new URL('.',page.href).href === new URL('.',link.href).href));
     // The site labels each deck on its first link and groups all slides on the page.
     let deckTitle = 'Diák';
     const pages = links.map(page=>{
@@ -240,6 +252,10 @@
     const stage = viewer.querySelector('.elte-slide-stage');
     const status = stage.querySelector('p');
     const pdfStatus = viewer.querySelector('.elte-pdf-status');
+    const original = document.createElement('a');
+    original.target = '_blank';
+    original.rel = 'noopener';
+    original.textContent = 'Dia megnyitása új lapon';
     const pdfController = new AbortController();
     viewer.querySelector('.elte-slide-navigation span').textContent = `/ ${pages.length}`;
 
@@ -249,7 +265,11 @@
     function updateStatus() {
       const image = images.get(current);
       if (image?.naturalHeight) viewer.style.setProperty('--slide-ratio',image.naturalWidth / image.naturalHeight);
-      status.textContent = !image?.complete ? 'Betöltés…' : image.naturalWidth ? '' : 'A dia nem tölthető be.';
+      status.textContent = !image?.complete ? 'Betöltés…' : image.naturalWidth ? '' : 'A dia nem tölthető be. ';
+      if (image?.complete && !image.naturalWidth) {
+        original.href = pages[current].url;
+        status.append(original);
+      }
     }
     function loadPage(index, priority) {
       if (!images.has(index)) {
@@ -294,7 +314,7 @@
     previous.addEventListener('click',()=>showPage(current - 1));
     next.addEventListener('click',()=>showPage(current + 1));
     stage.addEventListener('click',event=>{
-      if (!isNormalClick(event)) return;
+      if (!isNormalClick(event) || event.target.closest('a')) return;
       const {left,width} = stage.getBoundingClientRect();
       showPage(current + (event.clientX < left + width / 2 ? -1 : 1));
     });
@@ -362,7 +382,7 @@
         credentials:'same-origin', cache:'no-store', redirect:'manual',
         signal:AbortSignal.timeout(5000)
       });
-      if (response.type === 'opaqueredirect') return 'out';
+      if (response.type === 'opaqueredirect' || response.status === 401) return 'out';
       if (response.ok && /^text\/plain(?:\s*;|$)/i.test(response.headers.get('Content-Type') || '')) {
         // Some responses use a legacy encoding or already contain a replacement character for é.
         const message = await response.text();
@@ -397,14 +417,16 @@
     return link.origin === location.origin && /^\/Downloads\/progptin\/dia\d+\/Dia\d+\.jpg$/i.test(link.pathname);
   }
   async function checkSlide(url) {
+    // The protected file may treat HEAD and GET differently. Probe with the same
+    // method as the viewer and discard the body once the headers arrive.
     try {
       const response = await fetch(url,{
-        method:'HEAD', credentials:'same-origin', cache:'no-store', redirect:'manual',
-        signal:AbortSignal.timeout(5000)
+        credentials:'same-origin', cache:'no-store', redirect:'manual',
+        signal:AbortSignal.timeout(3000)
       });
+      void response.body?.cancel().catch(() => {});
       if (response.ok && /^image\//i.test(response.headers.get('Content-Type') || '')) return 'in';
-      if (response.type === 'opaqueredirect' || response.status === 401) return 'out';
-    } catch { /* Fall back to the login endpoint if the image probe fails. */ }
+    } catch { /* The login endpoint can still identify the current session. */ }
     return refresh();
   }
   document.addEventListener('click',async event=>{
@@ -430,10 +452,10 @@
   },true);
   window.addEventListener('focus',()=>{
     // Closing the iframe restores focus to the page; don't check twice for it.
-    if (performance.now() - lastCheckFinished > 1000) refresh();
+    if (performance.now() - lastCheckFinished > 1000) refresh(dialog.open);
   });
   window.addEventListener('pageshow',event=>{ if (event.persisted) refresh(); });
   document.addEventListener('visibilitychange',()=>refresh());
-  setInterval(refresh,120000);
+  setInterval(() => refresh(),120000);
   refresh();
 })();
